@@ -9,6 +9,7 @@ import slicer
 import vtk
 from slicer.ScriptedLoadableModule import ScriptedLoadableModule, ScriptedLoadableModuleWidget
 
+from BreastContourLib.readonly_views import ReadOnlyViews
 from BreastContourLib.core import discover_cases
 from BreastContourLib.runtime import CaseSession, named_segments, annotation_status, saved_annotation_status
 
@@ -43,6 +44,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self._updating = False
         self._brush_busy = False
         self._loading = False
+        self._readonly_views = None
         self._slice_observer = None
         self._wheel_observers = []
         self._wheel_event_tags = {}
@@ -59,6 +61,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self.layout.addWidget(data_group)
         data_layout = qt.QVBoxLayout(data_group)
         self.root_path = ctk.ctkPathLineEdit()
+        self.root_path.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Preferred)
         self.root_path.filters = ctk.ctkPathLineEdit.Dirs
         default_root = Path(__file__).resolve().parent.parent
         default_path = str(default_root) if (default_root / "segmentations.xlsx").exists() else ""
@@ -73,6 +76,12 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         data_layout.addWidget(self.root_path)
         self.import_button = qt.QPushButton("导入根目录")
         data_layout.addWidget(self.import_button)
+        self.view_button = qt.QPushButton("单独查看图像和分割（只读）")
+        self.view_button.connect("clicked()", self.choose_view_files)
+        data_layout.addWidget(self.view_button)
+        self.scene_view_button = qt.QPushButton('导入当前场景图像和分割（只读）')
+        self.scene_view_button.connect('clicked()',self.choose_scene_view)
+        data_layout.addWidget(self.scene_view_button)
         self.case_combo = qt.QComboBox()
         self.case_combo.minimumContentsLength = 20
         self.case_combo.sizeAdjustPolicy = qt.QComboBox.AdjustToMinimumContentsLengthWithIcon
@@ -109,8 +118,52 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self.frame_slider = qt.QSlider(qt.Qt.Horizontal)
         panel_layout.addWidget(self.frame_slider)
         self.jump_combo = qt.QComboBox()
+        self.jump_combo.minimumContentsLength = 20
+        self.jump_combo.sizeAdjustPolicy = qt.QComboBox.AdjustToMinimumContentsLengthWithIcon
         self.jump_combo.addItem("跳转范围端点或医生帧…", -1)
         panel_layout.addWidget(self.jump_combo)
+
+        self.view_options = qt.QWidget()
+        view_form = qt.QFormLayout(self.view_options)
+        view_form.setContentsMargins(0,0,0,0)
+        self.view_direction = qt.QComboBox()
+        self.view_direction.addItems(['K / 原始帧（红）','I / Sagittal（黄）','J / Coronal（绿）'])
+        self.view_direction.minimumContentsLength = 12
+        self.view_direction.sizeAdjustPolicy = qt.QComboBox.AdjustToMinimumContentsLengthWithIcon
+        self.view_direction.connect('currentIndexChanged(int)',self.view_direction_changed)
+        view_form.addRow('当前切片视图',self.view_direction)
+        self.view_aspect = qt.QComboBox()
+        self.view_aspect.addItems(['等体素显示','原始比例','自定义间距'])
+        self.view_aspect.connect('currentIndexChanged(int)',self.view_geometry_changed)
+        view_form.addRow('查看比例',self.view_aspect)
+        self.view_ratio = qt.QDoubleSpinBox()
+        self.view_ratio.setRange(0.01,100)
+        self.view_ratio.setDecimals(4)
+        self.view_ratio.setSingleStep(0.1)
+        self.view_ratio.setValue(1)
+        self.view_ratio.connect('valueChanged(double)',self.view_geometry_changed)
+        view_form.addRow('帧轴比例',self.view_ratio)
+        self.view_spacing_inputs = []
+        for axis in ('X / I','Y / J','Z / K'):
+            spacing_input = qt.QDoubleSpinBox()
+            spacing_input.setSizePolicy(qt.QSizePolicy.Ignored,qt.QSizePolicy.Fixed)
+            spacing_input.setDecimals(8)
+            spacing_input.setRange(0.00000001,10000)
+            spacing_input.setSingleStep(0.001)
+            spacing_input.setSuffix(' mm')
+            spacing_input.setKeyboardTracking(False)
+            view_form.addRow(axis+' 显示间距',spacing_input)
+            self.view_spacing_inputs.append(spacing_input)
+        self.apply_spacing_button = qt.QPushButton('应用自定义间距')
+        self.apply_spacing_button.connect('clicked()',self.view_geometry_changed)
+        view_form.addRow(self.apply_spacing_button)
+        warning = qt.QLabel('显示比例调整，不作为真实尺寸依据。原生切片条单位为 mm，左侧索引为整数。')
+        warning.wordWrap = True
+        warning.setSizePolicy(qt.QSizePolicy.Ignored,qt.QSizePolicy.Preferred)
+        view_form.addRow(warning)
+        self.view_options.visible = False
+        panel_layout.addWidget(self.view_options)
+        self.frame_spin.setSizePolicy(qt.QSizePolicy.Ignored,qt.QSizePolicy.Fixed)
 
         brush_row = qt.QFormLayout()
         self.paint_size = qt.QDoubleSpinBox()
@@ -175,6 +228,10 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         panel_layout.addWidget(self.issue_list)
         self.layout.addStretch(1)
         self.annotation_panel.enabled = False
+        # Text should adapt to the panel, not force the image view narrower.
+        for label in (self.note_label, self.frame_label, self.status):
+            label.setMinimumWidth(0)
+            label.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Preferred)
 
         self.import_button.connect("clicked()", self.import_root)
         # Connect only after restoring settings: startup remains manual.
@@ -203,12 +260,15 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
     def enter(self):
         self._active = True
         self.session.protect_doctor_display = True
-        self.editor.setupViewObservations()
+        if not self.session.read_only:
+            self.editor.setupViewObservations()
         if self.session.case:
             self.attach_view()
-            self.editor.setActiveEffectByName("Paint")
+            if not self.session.read_only:
+                self.editor.setActiveEffectByName("Paint")
 
     def exit(self):
+        self.close_readonly_views()
         self._auto_import_timer.stop()
         self.end_space_smart()
         self._active = False
@@ -314,6 +374,203 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             self.import_button.enabled = True
             self.root_path.enabled = True
 
+    def choose_view_files(self):
+        self._auto_import_timer.stop()
+        dialog = qt.QDialog(slicer.util.mainWindow())
+        dialog.setWindowTitle("单独查看图像和分割（只读）")
+        layout = qt.QFormLayout(dialog)
+        image = ctk.ctkPathLineEdit()
+        image.objectName = "readonlyImagePath"
+        image.filters = ctk.ctkPathLineEdit.Files
+        image.nameFilters = ["图像 (*.dcm *.nrrd *.nii *.nii.gz *.mha *.mhd)", "所有文件 (*)"]
+        segmentation = ctk.ctkPathLineEdit()
+        segmentation.objectName = "readonlySegmentationPath"
+        segmentation.filters = ctk.ctkPathLineEdit.Files
+        segmentation.nameFilters = ["分割 (*.nrrd *.seg.nrrd)", "所有文件 (*)"]
+        layout.addRow("图像文件（必选）", image)
+        layout.addRow("分割文件（可选）", segmentation)
+        # Explicit widgets avoid PythonQt selecting the orientation-only
+        # QDialogButtonBox overload and silently creating no standard buttons.
+        buttons = qt.QHBoxLayout()
+        load_button = qt.QPushButton("确认加载")
+        load_button.objectName = "readonlyLoadButton"
+        load_button.setDefault(True)
+        cancel_button = qt.QPushButton("取消")
+        load_button.connect("clicked()", dialog.accept)
+        cancel_button.connect("clicked()", dialog.reject)
+        buttons.addStretch(1)
+        buttons.addWidget(load_button)
+        buttons.addWidget(cancel_button)
+        layout.addRow(buttons)
+        if dialog.exec() == qt.QDialog.Accepted:
+            self.open_view(image.currentPath, segmentation.currentPath or None)
+
+    def choose_scene_view(self):
+        self._auto_import_timer.stop()
+        dialog = qt.QDialog(slicer.util.mainWindow())
+        dialog.setWindowTitle('导入当前场景图像和分割（只读）')
+        form = qt.QFormLayout(dialog)
+        image = slicer.qMRMLNodeComboBox()
+        image.objectName = 'readonlySceneImage'
+        image.nodeTypes = ['vtkMRMLScalarVolumeNode']
+        image.noneEnabled = True
+        image.addEnabled = image.removeEnabled = image.renameEnabled = False
+        image.setMRMLScene(slicer.mrmlScene)
+        segmentation = slicer.qMRMLNodeComboBox()
+        segmentation.objectName = 'readonlySceneSegmentation'
+        segmentation.nodeTypes = ['vtkMRMLSegmentationNode']
+        segmentation.noneEnabled = True
+        segmentation.addEnabled = segmentation.removeEnabled = segmentation.renameEnabled = False
+        segmentation.setMRMLScene(slicer.mrmlScene)
+        volume = self.session.volume
+        if volume is None:
+            manager = slicer.app.layoutManager()
+            view = manager.sliceWidget('Red') if manager else None
+            if view:
+                volume = view.sliceLogic().GetSliceCompositeNode().GetBackgroundVolumeID()
+                volume = slicer.mrmlScene.GetNodeByID(volume) if volume else None
+        if volume is None and image.nodeCount() == 1:
+            volume = image.nodeFromIndex(0)
+        image.setCurrentNode(volume)
+        reference = self.session.work if self.session.work is not None else self.session.doctor
+        if reference is None and segmentation.nodeCount() == 1:
+            reference = segmentation.nodeFromIndex(0)
+        segmentation.setCurrentNode(reference)
+        form.addRow('当前图像（必选）',image)
+        form.addRow('当前分割（可选）',segmentation)
+        buttons = qt.QHBoxLayout()
+        load = qt.QPushButton('确认加载')
+        load.objectName = 'readonlySceneLoad'
+        load.setDefault(True)
+        load.enabled = image.currentNode() is not None
+        image.connect('currentNodeChanged(vtkMRMLNode*)',lambda node:setattr(load,'enabled',node is not None))
+        cancel = qt.QPushButton('取消')
+        load.connect('clicked()',dialog.accept)
+        cancel.connect('clicked()',dialog.reject)
+        buttons.addWidget(load);buttons.addWidget(cancel)
+        form.addRow(buttons)
+        if dialog.exec() == qt.QDialog.Accepted:
+            self.open_view(image.currentNode(),segmentation.currentNode())
+
+    def set_view_mode_controls(self):
+        readonly = self.session.read_only
+        self.view_options.visible = readonly
+        if readonly:
+            old = self.view_aspect.blockSignals(True)
+            self.view_aspect.setCurrentIndex(2 if self.session.view_spacing is not None else (0 if self.session.view_equal else 1))
+            self.view_aspect.blockSignals(old)
+            old = self.view_ratio.blockSignals(True)
+            self.view_ratio.setValue(self.session.view_ratio)
+            self.view_ratio.blockSignals(old)
+            self.view_ratio.enabled = self.session.view_equal
+            for control,value in zip(self.view_spacing_inputs,self.session.view_custom_spacing):
+                control.setValue(value)
+                control.enabled = self.session.view_spacing is not None
+            self.apply_spacing_button.enabled = self.session.view_spacing is not None
+        else:
+            self.frame_spin.setPrefix('帧索引 ')
+            for control in (self.frame_spin,self.frame_slider,self.previous_frame,self.next_frame):
+                control.enabled = True
+        for control in (self.editor, self.paint_size, self.erase_size,
+                        self.smart_tolerance, self.smart_radius, self.check_button,
+                        self.save_button, self.issue_list):
+            control.enabled = not readonly
+        self.doctor_visible.text = "显示分割（只读）" if readonly else "显示医生原始轮廓（半透明参考）"
+        self.doctor_visible.enabled = self.session.doctor is not None
+
+    def view_direction_changed(self, index):
+        if self._readonly_views and 0 <= index < 3:
+            self._readonly_views.activate(ReadOnlyViews.NAMES[index])
+
+    def view_geometry_changed(self, *args):
+        self.view_ratio.enabled = self.view_aspect.currentIndex == 0
+        custom = self.view_aspect.currentIndex == 2
+        for control in self.view_spacing_inputs:
+            control.enabled = custom
+        self.apply_spacing_button.enabled = custom
+        if self._readonly_views:
+            values = tuple(control.value for control in self.view_spacing_inputs) if custom else None
+            self._readonly_views.apply_geometry(self.view_aspect.currentIndex == 0,self.view_ratio.value,values)
+
+    def close_readonly_views(self):
+        if self._readonly_views:
+            self._readonly_views.close()
+            self._readonly_views = None
+
+    def open_view(self, image_path, segmentation_path=None):
+        if self._loading or self._importing_root:
+            return False
+        self._auto_import_timer.stop()
+        candidate = CaseSession(self.on_data_changed)
+        self._loading = True
+        slicer.app.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+            # Read and validate before detaching the current view or saving it.
+            if hasattr(image_path,'IsA'):
+                image_node, segmentation_node = image_path,segmentation_path
+                candidate.load_view_nodes(image_node,segmentation_node)
+                image_path = image_node.GetName()+'（当前场景）'
+                segmentation_path = segmentation_node.GetName()+'（当前场景）' if segmentation_node else None
+            else:
+                candidate.load_view(image_path, segmentation_path)
+            self._loading = False
+            allowed = self.confirm_switch()
+            self._loading = True
+            if not allowed:
+                candidate.close()
+                return False
+            old = self.session
+            if old.case and not old.read_only:
+                self.update_case_status(old.case,self._case_statuses.get(old.case.uid,"待确认"))
+            old_index = self.current_index
+            self.detach()
+            self.session = candidate
+            try:
+                self.set_view_mode_controls()
+                self.annotation_panel.enabled = True
+                self.frame_spin.setRange(0,self.session.shape[0]-1)
+                self.frame_slider.setRange(0,self.session.shape[0]-1)
+                self.attach_view()
+            except Exception:
+                self.detach()
+                self.session = old
+                self.current_index = old_index
+                if old.case:
+                    self.set_view_mode_controls()
+                    self.frame_spin.setRange(0,old.shape[0]-1)
+                    self.frame_slider.setRange(0,old.shape[0]-1)
+                    if not old.read_only:
+                        self.editor.setMRMLSegmentEditorNode(old.editor_node)
+                        self.editor.setSegmentationNode(old.work)
+                        self.editor.setSourceVolumeNode(old.volume)
+                    self.attach_view()
+                raise
+            old.close()
+            self.current_index = -1
+            self.case_combo.blockSignals(True)
+            self.case_combo.setCurrentIndex(-1)
+            self.case_combo.blockSignals(False)
+            self.issues = []
+            self.issue_list.clear()
+            self.jump_combo.clear()
+            self.jump_combo.addItem("跳转分割非空帧…", -1)
+            for frame in self.session.doctor_frames:
+                self.jump_combo.addItem(f"分割帧：{int(frame)}",int(frame))
+            metrics = qt.QFontMetrics(self.note_label.font)
+            def short_name(path):
+                return metrics.elidedText(Path(path).name,qt.Qt.ElideMiddle,260) if path else "未选择"
+            self.note_label.text = "只读查看 · 不使用表格\n图像：" + short_name(image_path) + "\n分割：" + short_name(segmentation_path)
+            self.note_label.toolTip = "图像：" + str(image_path) + "\n分割：" + (str(segmentation_path) if segmentation_path else "未选择")
+            self.status.text = "只读查看；不会创建工作文件或保存标注。"
+            return True
+        except Exception as exc:
+            candidate.close()
+            self.error(exc)
+            return False
+        finally:
+            self._loading = False
+            slicer.app.restoreOverrideCursor()
+
     def select_case(self, index):
         if self._loading or index < 0 or index >= len(self.cases) or index == self.current_index:
             return
@@ -327,7 +584,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         slicer.app.setOverrideCursor(qt.Qt.WaitCursor)
         try:
             # Restore the saved status when leaving unsaved/discarded edits.
-            if self.session.case:
+            if self.session.case and not self.session.read_only:
                 self.update_case_status(self.session.case,
                     self._case_statuses.get(self.session.case.uid,"待确认"))
             self.detach()
@@ -344,7 +601,10 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             self.update_case_status(case,state)
             self.case_combo.setItemData(index, "\n".join(case.warnings), qt.Qt.ToolTipRole)
             note_text = ((case.note.strip() or "（空）") + " · 无需标注") if case.annotation_exempt else case.note
+            self.note_label.toolTip = ""
             self.note_label.text = "原始备注：" + note_text + ("\n提示：" + "；".join(case.warnings) if case.warnings else "")
+            self.set_view_mode_controls()
+            self.editor.setupViewObservations()
             self.editor.setMRMLSegmentEditorNode(self.session.editor_node)
             self.editor.setSegmentationNode(self.session.work)
             self.editor.setSourceVolumeNode(self.session.volume)
@@ -392,6 +652,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             slicer.app.restoreOverrideCursor()
 
     def detach(self):
+        self.close_readonly_views()
         self.end_space_smart()
         self.remove_frame_wheel_observers()
         self.clear_overlay()
@@ -402,17 +663,12 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             self.session.editor_node.RemoveObserver(self._brush_observer)
             self._brush_observer = None
         self.editor.setActiveEffectByName("")
+        self.editor.removeViewObservations()
         self.editor.setSegmentationNode(None)
         self.editor.setSourceVolumeNode(None)
         self.editor.setMRMLSegmentEditorNode(self.empty_editor_node)
 
-    def attach_view(self):
-        self.remove_frame_wheel_observers()
-        manager = slicer.app.layoutManager()
-        manager.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutOneUpRedSliceView)
-        self.slice_widget = manager.sliceWidget("Red")
-        self.slice_widget.sliceController().setVisible(False)
-        annotation = self.slice_widget.sliceView().cornerAnnotation()
+    def style_annotation(self, annotation):
         annotation.SetMaximumFontSize(18)
         # VTK does not inherit Qt's Chinese fallback fonts. Explicitly provide
         # a Chinese font file on Windows as well as Linux.
@@ -434,6 +690,19 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
                 annotation.GetTextProperty().SetFontFamily(vtk.VTK_FONT_FILE)
                 annotation.GetTextProperty().SetFontFile(str(font))
                 break
+
+    def attach_view(self):
+        self.close_readonly_views()
+        if self.session.read_only:
+            self._readonly_views = ReadOnlyViews(self)
+            return
+        self.remove_frame_wheel_observers()
+        manager = slicer.app.layoutManager()
+        manager.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutOneUpRedSliceView)
+        self.slice_widget = manager.sliceWidget("Red")
+        self.slice_widget.sliceController().setVisible(True)
+        annotation = self.slice_widget.sliceView().cornerAnnotation()
+        self.style_annotation(annotation)
         slicer.util.setSliceViewerLayers(background=self.session.volume)
         self.set_doctor_visible(self.doctor_visible.checked)
         node = self.slice_widget.mrmlSliceNode()
@@ -485,6 +754,10 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         interactor.GetCommand(self._wheel_event_tags[event]).SetAbortFlag(1)
 
     def go_to_frame(self, frame):
+        if self.session.read_only:
+            if self._readonly_views and not self._updating:
+                self._readonly_views.go_to(frame)
+            return
         if self._updating or not self.session.case or not hasattr(self, "slice_widget"):
             return
         frame = max(0, min(int(frame), self.session.shape[0]-1))
@@ -523,6 +796,9 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self.go_to_frame(round(ijk[2]))
 
     def update_frame_text(self):
+        if self.session.read_only and self._readonly_views:
+            self._readonly_views.sync_controls()
+            return
         frame = self._frame
         matches = [f"肿瘤{number} · {r.category} {r.start}–{r.end}"
                    for number, r in enumerate(self.session.case.ranges, 1) if r.contains(frame)]
@@ -530,20 +806,25 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         exempt = self.session.case.annotation_exempt
         text = f"帧索引 {frame} · 第 {frame+1}/{self.session.shape[0]} 帧\n" + ("无需标注" if exempt else (" / ".join(matches) or "表格范围外"))
         text += "\n医生参考帧 · 可重新标注" if locked else "\n可编辑"
+        if self.session.read_only:
+            text = f"帧索引 {frame} · 第 {frame+1}/{self.session.shape[0]} 帧\n只读查看" + (" · 分割非空帧" if locked else "")
         for number, item in enumerate(self.session.case.ranges, 1):
             if item.contains(frame):
                 references = [str(int(k)) for k in self.session.doctor_frames if item.contains(int(k))]
                 text += f"\n肿瘤{number} 医生参考帧：" + (", ".join(references) or "未找到")
         self.frame_label.text = text
         annotation = self.slice_widget.sliceView().cornerAnnotation()
-        annotation.SetText(vtk.vtkCornerAnnotation.UpperLeft, self.session.case.uid + "\n" + text)
+        title = self.session.case.uid
+        if self.session.read_only and len(title) > 48:
+            title = title[:22] + "…" + title[-22:]
+        annotation.SetText(vtk.vtkCornerAnnotation.UpperLeft, title + "\n" + text)
         range_text = "标注范围（每行一个肿瘤，帧索引）\n" + (
             "\n".join(("▶ " if item.contains(frame) else "") +
                       f"肿瘤{number} · {item.category}：{item.start}–{item.end}" +
                       (f" · 中间帧 {item.middle}" if item.middle is not None else "")
                       for number, item in enumerate(self.session.case.ranges, 1))
             or ("无需标注" if exempt else "未解析到标注范围，请核对原始备注"))
-        annotation.SetText(vtk.vtkCornerAnnotation.UpperRight, range_text)
+        annotation.SetText(vtk.vtkCornerAnnotation.UpperRight, "只读查看 · 无表格范围" if self.session.read_only else range_text)
         self.slice_widget.sliceView().scheduleRender()
 
     def clear_overlay(self):
@@ -556,6 +837,10 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
     def jump_selected(self, index):
         frame = self.jump_combo.itemData(index)
         if frame is not None and int(frame) >= 0:
+            if self._readonly_views:
+                self._readonly_views.axes['Red'] = 2
+                self._readonly_views.configure()
+                self._readonly_views.activate('Red')
             self.go_to_frame(int(frame))
 
     def size_changed(self, effect, value):
@@ -563,7 +848,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self.apply_brush()
 
     def begin_space_smart(self):
-        if self._space_smart or not self._active or not self.session.case:
+        if self._space_smart or not self._active or not self.session.case or self.session.read_only:
             return
         effect = self.editor.activeEffect()
         self._space_restore_effect = effect.name if effect else ""
@@ -681,7 +966,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         return "待确认" if any(i.kind == "待确认空帧" for i in issues) else "已有结果"
 
     def run_check(self):
-        if not self.session.case:
+        if not self.session.case or self.session.read_only:
             return None
         effect = self.editor.activeEffect()
         restore_effect = effect.name if effect else "Paint"
@@ -716,7 +1001,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             self.go_to_frame(issue.frame)
 
     def save(self):
-        if not self.session.case or self._loading:
+        if not self.session.case or self.session.read_only or self._loading:
             return False
         issues = self.run_check()
         if issues is None:
@@ -822,6 +1107,7 @@ class SaveKeyFilter(qt.QObject):
                     if event.key() == qt.Qt.Key_S:
                         self.widget.save()
                     else:
-                        self.widget.editor.undo()
+                        if not widget.session.read_only:
+                            self.widget.editor.undo()
                 return True
         return False

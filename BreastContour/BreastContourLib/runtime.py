@@ -1,5 +1,7 @@
 """Independent doctor reference and editable contour lifecycle."""
 import hashlib
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import slicer
@@ -86,6 +88,12 @@ def saved_annotation_status(case):
 class CaseSession:
     def __init__(self, changed=None):
         self.case = self.volume = self.work = self.doctor = self.editor_node = None
+        self.read_only = False
+        self.view_transform = None
+        self.view_equal = True
+        self.view_spacing = None
+        self.view_custom_spacing = None
+        self.view_ratio = 1.0
         self.shape = None
         self.doctor_frames = np.array([], dtype=int)
         self.dirty = False
@@ -105,11 +113,16 @@ class CaseSession:
             obj.RemoveObserver(tag)
         self._observers.clear()
         self._doctor_observed_node = None
-        for node in (self.editor_node, self.work, self.doctor, self.volume):
+        for node in (self.editor_node, self.work, self.doctor, self.volume, self.view_transform):
             remove_node(node)
         self.case = self.work = self.doctor = self.volume = self.editor_node = None
         self.doctor_frames = np.array([], dtype=int)
         self.dirty = False
+        self.read_only = False
+        self.view_transform = None
+        self.view_spacing = self.view_custom_spacing = None
+        self.view_equal, self.view_ratio = True,1.0
+        self.shape = None
         self._guard_pending = False
         self._doctor_display_pending = False
 
@@ -154,6 +167,155 @@ class CaseSession:
             native = vtk_to_numpy(image.GetPointData().GetScalars()).reshape(image.GetDimensions()[::-1])
             result[z0:z1+1, y0:y1+1, x0:x1+1] = native == segment.GetLabelValue()
         return result
+
+    def view_matrix(self):
+        matrix = vtk.vtkMatrix4x4()
+        self.volume.GetIJKToRASMatrix(matrix)
+        if self.view_transform:
+            transform = vtk.vtkMatrix4x4()
+            self.view_transform.GetMatrixTransformToParent(transform)
+            vtk.vtkMatrix4x4.Multiply4x4(transform,matrix,matrix)
+        return matrix
+
+    def set_view_geometry(self, equal=True, ratio=1.0, spacing=None):
+        """Change display geometry only, in the volume's own axes about its center."""
+        if not self.read_only or self.volume is None:
+            raise RuntimeError("显示比例仅适用于只读查看")
+        ratio = float(ratio)
+        if not np.isfinite(ratio) or not 0.01 <= ratio <= 100:
+            raise ValueError("帧轴比例必须在 0.01–100 之间")
+        matrix = vtk.vtkMatrix4x4()
+        self.volume.GetIJKToRASMatrix(matrix)
+        original = matrix_array(matrix)
+        original_spacing = np.linalg.norm(original[:3,:3],axis=0)
+        if np.any(original_spacing <= 0):
+            raise ValueError("图像间距无效")
+        custom = None
+        if spacing is not None:
+            custom = np.asarray(spacing,dtype=float)
+            if custom.shape != (3,) or not np.isfinite(custom).all() or np.any(custom < 1e-8) or np.any(custom > 10000):
+                raise ValueError("X/Y/Z 间距须为 0.00000001–10000 范围内的有限正数")
+        target = custom if custom is not None else (original_spacing[0]*np.array([1,1,ratio]) if equal else original_spacing)
+        scale = target/original_spacing
+        center = (np.array(self.shape[::-1])-1)/2
+        local = np.diag([*scale,1.0])
+        local[:3,3] = center*(1-scale)
+        display = original @ local @ np.linalg.inv(original)
+        if self.view_transform is None:
+            self.view_transform = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLLinearTransformNode','只读显示比例（非真实尺寸）')
+            self.view_transform.SetAttribute('SonoContour.DisplayOnly','1')
+            self.view_transform.SetSaveWithScene(False)
+            self.view_transform.SetHideFromEditors(True)
+            self.volume.SetAndObserveTransformNodeID(self.view_transform.GetID())
+            if self.doctor:
+                self.doctor.SetAndObserveTransformNodeID(self.view_transform.GetID())
+        transform = vtk.vtkMatrix4x4()
+        for i in range(4):
+            for j in range(4):
+                transform.SetElement(i,j,float(display[i,j]))
+        self.view_transform.SetMatrixTransformToParent(transform)
+        self.view_equal, self.view_ratio = bool(equal) and custom is None,ratio
+        self.view_spacing = tuple(custom) if custom is not None else None
+        if self.view_custom_spacing is None:
+            self.view_custom_spacing = tuple(original_spacing)
+        if custom is not None:
+            self.view_custom_spacing = tuple(custom)
+
+    def load_view(self, image_path, segmentation_path=None):
+        """Load display-only nodes; never create a work file or editor state."""
+        if self.case:
+            raise RuntimeError("请先关闭当前病例")
+        self.read_only = True
+        try:
+            image_path = Path(image_path).expanduser()
+            if not image_path.is_file():
+                raise ValueError("图像文件不存在")
+            if segmentation_path and not Path(segmentation_path).is_file():
+                raise ValueError("分割文件不存在")
+            self.case = SimpleNamespace(uid=image_path.name, ranges=[], annotation_exempt=False)
+            self.volume = slicer.util.loadVolume(str(image_path), {"show": False})
+            if segmentation_path:
+                self.doctor = slicer.util.loadSegmentation(str(segmentation_path), {"show": False})
+                if self.doctor is None:
+                    raise ValueError("分割读取失败")
+            self._prepare_view()
+        except Exception:
+            self.close()
+            raise
+
+    def _prepare_view(self):
+        image = self.volume.GetImageData() if self.volume else None
+        if image is None or image.GetNumberOfScalarComponents() != 1:
+            raise ValueError("只读查看仅支持单通道多帧图像")
+        self.shape = tuple(image.GetDimensions()[::-1])
+        if min(self.shape) < 1:
+            raise ValueError("图像没有有效帧")
+        self.volume.SetSaveWithScene(False)
+        if self.doctor is not None:
+            self.doctor.SetSaveWithScene(False)
+            if not self.doctor.CreateBinaryLabelmapRepresentation():
+                raise ValueError("分割无法转换为二维标签图")
+            self.validate_geometry(self.doctor)
+            occupied = set()
+            for sid in named_segments(self.doctor).values():
+                segment = self.doctor.GetSegmentation().GetSegment(sid)
+                labelmap = segment.GetRepresentation("Binary labelmap")
+                if labelmap is not None and labelmap.GetNumberOfPoints():
+                    native = vtk_to_numpy(labelmap.GetPointData().GetScalars()).reshape(labelmap.GetDimensions()[::-1])
+                    frames = np.flatnonzero(np.any(native == segment.GetLabelValue(), axis=(1,2)))
+                    occupied.update(int(k)+labelmap.GetExtent()[4] for k in frames)
+            self.doctor_frames = np.array(sorted(occupied),dtype=int)
+        self.set_view_geometry()
+
+    def load_view_nodes(self, volume, segmentation=None):
+        """Snapshot unsaved scene data without mutating or owning the sources."""
+        if self.case:
+            raise RuntimeError("请先关闭当前病例")
+        self.read_only = True
+        try:
+            if volume is None or not volume.IsA('vtkMRMLScalarVolumeNode') or volume.GetScene() != slicer.mrmlScene:
+                raise ValueError("请选择当前场景中的单通道图像")
+            if volume.GetImageData() is None:
+                raise ValueError("所选图像没有像素数据")
+            if segmentation is not None and (not segmentation.IsA('vtkMRMLSegmentationNode') or segmentation.GetScene() != slicer.mrmlScene):
+                raise ValueError("请选择当前场景中的分割")
+            self.case = SimpleNamespace(uid=volume.GetName(),ranges=[],annotation_exempt=False)
+            self.volume = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLScalarVolumeNode',volume.GetName()+' 只读副本')
+            self.volume.CopyOrientation(volume)
+            image = vtk.vtkImageData()
+            image.DeepCopy(volume.GetImageData())
+            self.volume.SetAndObserveImageData(image)
+            self.volume.CreateDefaultDisplayNodes()
+            if volume.GetDisplayNode():
+                self.volume.GetDisplayNode().CopyContent(volume.GetDisplayNode())
+            self._copy_scene_geometry(volume,self.volume)
+            if segmentation is not None:
+                self.doctor = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLSegmentationNode',segmentation.GetName()+' 只读副本')
+                self.doctor.GetSegmentation().DeepCopy(segmentation.GetSegmentation())
+                self.doctor.CreateDefaultDisplayNodes()
+                self.doctor.GetDisplayNode().SetVisibility(False)
+                self._copy_scene_geometry(segmentation,self.doctor)
+            self._prepare_view()
+        except Exception:
+            self.close()
+            raise
+
+    @staticmethod
+    def _copy_scene_geometry(source, target):
+        parent = source.GetParentTransformNode()
+        if parent is None or parent.GetAttribute('SonoContour.DisplayOnly') == '1':
+            return
+        matrix = vtk.vtkMatrix4x4()
+        if not parent.GetMatrixTransformToWorld(matrix):
+            raise ValueError("暂不支持带非线性变换的场景数据")
+        temporary = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLLinearTransformNode')
+        try:
+            temporary.SetMatrixTransformToParent(matrix)
+            target.SetAndObserveTransformNodeID(temporary.GetID())
+            if not slicer.vtkSlicerTransformLogic().hardenTransform(target):
+                raise ValueError("无法读取所选数据的空间变换")
+        finally:
+            remove_node(temporary)
 
     def load(self, case):
         if self.case:
@@ -324,6 +486,8 @@ class CaseSession:
             self.changed(False)
 
     def enforce(self):
+        if self.read_only:
+            raise RuntimeError("只读查看不允许编辑、检查或保存")
         if self.work.GetParentTransformNode() or self.volume.GetParentTransformNode():
             raise ValueError("第一版不支持病例上的空间变换，请重新打开病例")
         self.validate_geometry(self.work)
