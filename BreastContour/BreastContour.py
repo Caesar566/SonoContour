@@ -78,7 +78,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         data_layout.addWidget(self.root_path)
         self.import_button = qt.QPushButton("导入根目录")
         data_layout.addWidget(self.import_button)
-        self.view_button = qt.QPushButton("单独查看图像和分割（只读）")
+        self.view_button = qt.QPushButton("单独导入图像和分割（可编辑）")
         self.view_button.connect("clicked()", self.choose_view_files)
         data_layout.addWidget(self.view_button)
         self.scene_view_button = qt.QPushButton('导入当前场景图像和分割（只读）')
@@ -397,10 +397,10 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             self.import_button.enabled = True
             self.root_path.enabled = True
 
-    def choose_view_files(self):
+    def choose_view_files(self, editable=True):
         self._auto_import_timer.stop()
         dialog = qt.QDialog(slicer.util.mainWindow())
-        dialog.setWindowTitle("单独查看图像和分割（只读）")
+        dialog.setWindowTitle("单独导入图像和分割（可编辑）" if editable else "单独查看图像和分割（只读）")
         layout = qt.QFormLayout(dialog)
         image = ctk.ctkPathLineEdit()
         image.objectName = "readonlyImagePath"
@@ -421,12 +421,21 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         cancel_button = qt.QPushButton("取消")
         load_button.connect("clicked()", dialog.accept)
         cancel_button.connect("clicked()", dialog.reject)
+        requested_editable = [editable]
+        if editable:
+            preview_button = qt.QPushButton('仅预览（只读）')
+            preview_button.objectName = 'standalonePreviewButton'
+            def preview_only():
+                requested_editable[0] = False
+                dialog.accept()
+            preview_button.connect('clicked()',preview_only)
+            buttons.addWidget(preview_button)
         buttons.addStretch(1)
         buttons.addWidget(load_button)
         buttons.addWidget(cancel_button)
         layout.addRow(buttons)
         if dialog.exec() == qt.QDialog.Accepted:
-            self.open_view(image.currentPath, segmentation.currentPath or None)
+            self.open_view(image.currentPath, segmentation.currentPath or None, editable=requested_editable[0])
 
     def choose_scene_view(self):
         self._auto_import_timer.stop()
@@ -509,7 +518,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
                         self.smart_tolerance, self.smart_radius, self.check_button,
                         self.save_button, self.issue_list):
             control.enabled = not readonly
-        self.doctor_visible.text = "显示分割（只读）" if readonly else "显示医生原始轮廓（半透明参考）"
+        self.doctor_visible.text = "显示分割（只读）" if readonly else ("显示导入时的原始分割参考" if self.session.standalone else "显示医生原始轮廓（半透明参考）")
         self.doctor_visible.enabled = self.session.doctor is not None
 
     def view_direction_changed(self, index):
@@ -545,7 +554,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             self._readonly_views.close()
             self._readonly_views = None
 
-    def open_view(self, image_path, segmentation_path=None):
+    def open_view(self, image_path, segmentation_path=None, editable=False):
         if self._loading or self._importing_root:
             return False
         self._auto_import_timer.stop()
@@ -559,6 +568,8 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
                 candidate.load_view_nodes(image_node,segmentation_node)
                 image_path = image_node.GetName()+'（当前场景）'
                 segmentation_path = segmentation_node.GetName()+'（当前场景）' if segmentation_node else None
+            elif editable:
+                candidate.load_standalone(image_path,segmentation_path)
             else:
                 candidate.load_view(image_path, segmentation_path)
             self._loading = False
@@ -576,6 +587,14 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             try:
                 self.set_view_mode_controls()
                 self.annotation_panel.enabled = True
+                if not self.session.read_only:
+                    self.editor.setMRMLSegmentEditorNode(self.session.editor_node)
+                    self.editor.setSegmentationNode(self.session.work)
+                    self.editor.setSourceVolumeNode(self.session.volume)
+                    self.session.work.GetDisplayNode().SetVisibility(True)
+                    self.editor.setCurrentSegmentID(next(iter(named_segments(self.session.work).values())))
+                    self.editor.setupViewObservations()
+                    self._brush_observer = self.session.editor_node.AddObserver(vtk.vtkCommand.ModifiedEvent,self.brush_parameters_changed,-1.0)
                 self.frame_spin.setRange(0,self.session.shape[0]-1)
                 self.frame_slider.setRange(0,self.session.shape[0]-1)
                 self.attach_view()
@@ -607,9 +626,15 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             metrics = qt.QFontMetrics(self.note_label.font)
             def short_name(path):
                 return metrics.elidedText(Path(path).name,qt.Qt.ElideMiddle,260) if path else "未选择"
-            self.note_label.text = "只读查看 · 不使用表格\n图像：" + short_name(image_path) + "\n分割：" + short_name(segmentation_path)
+            mode = '独立标注 · 无表格，所有帧可编辑' if self.session.standalone else '只读查看 · 不使用表格'
+            self.note_label.text = mode + "\n图像：" + short_name(image_path) + "\n分割：" + short_name(segmentation_path)
             self.note_label.toolTip = "图像：" + str(image_path) + "\n分割：" + (str(segmentation_path) if segmentation_path else "未选择")
-            self.status.text = "只读查看；不会创建工作文件或保存标注。"
+            if self.session.standalone:
+                self.editor.setActiveEffectByName('Paint')
+                self.on_effect_changed()
+                self.status.text = '已导入可编辑副本；首次保存时另选输出文件，源分割不改写。'
+            else:
+                self.status.text = "只读查看；不会创建工作文件或保存标注。"
             return True
         except Exception as exc:
             candidate.close()
@@ -889,10 +914,12 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             if item.contains(frame):
                 references = [str(int(k)) for k in self.session.doctor_frames if item.contains(int(k))]
                 text += f"\n肿瘤{number} 医生参考帧：" + (", ".join(references) or "未找到")
+        if self.session.standalone:
+            text = f'帧索引 {frame} · 第 {frame+1}/{self.session.shape[0]} 帧\n独立标注 · 所有帧可编辑'
         self.frame_label.text = text
         annotation = self.slice_widget.sliceView().cornerAnnotation()
         title = self.session.case.uid
-        if self.session.read_only and len(title) > 48:
+        if (self.session.read_only or self.session.standalone) and len(title) > 48:
             title = title[:22] + "…" + title[-22:]
         annotation.SetText(vtk.vtkCornerAnnotation.UpperLeft, title + "\n" + text)
         range_text = "标注范围（每行一个肿瘤，帧索引）\n" + (
@@ -901,7 +928,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
                       (f" · 中间帧 {item.middle}" if item.middle is not None else "")
                       for number, item in enumerate(self.session.case.ranges, 1))
             or ("无需标注" if exempt else "未解析到标注范围，请核对原始备注"))
-        annotation.SetText(vtk.vtkCornerAnnotation.UpperRight, "只读查看 · 无表格范围" if self.session.read_only else range_text)
+        annotation.SetText(vtk.vtkCornerAnnotation.UpperRight, "只读查看 · 无表格范围" if self.session.read_only else ("独立标注 · 无表格范围" if self.session.standalone else range_text))
         self.slice_widget.sliceView().scheduleRender()
 
     def clear_overlay(self):
@@ -1103,8 +1130,24 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
     def save(self):
         if not self.session.case or self.session.read_only or self._loading:
             return False
+        first_output = self.session.standalone and self.session.case.output is None
+        if first_output:
+            suggestion = self.session.case.image.parent/'Segment-edited.seg.nrrd'
+            filename = qt.QFileDialog.getSaveFileName(slicer.util.mainWindow(),'保存独立工作分割',str(suggestion),'分割文件 (*.seg.nrrd *.nrrd)')
+            if not filename:
+                return False
+            output = Path(str(filename)).expanduser().resolve()
+            if not output.name.lower().endswith('.nrrd'):
+                output = Path(str(output)+'.seg.nrrd')
+            sources = (self.session.case.image,self.session.case.doctor)
+            if any(source is not None and (output == source or (output.exists() and source.exists() and output.samefile(source))) for source in sources):
+                self.error('请另选输出文件，不能覆盖源图像或源分割。')
+                return False
+            self.session.case.output = output
         issues = self.run_check()
         if issues is None:
+            if first_output:
+                self.session.case.output = None
             return False
         if issues:
             box = qt.QMessageBox(slicer.util.mainWindow())
@@ -1115,6 +1158,8 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             box.setDefaultButton(back)
             box.exec()
             if box.clickedButton() != proceed:
+                if first_output:
+                    self.session.case.output = None
                 return False
         effect = self.editor.activeEffect()
         restore_effect = effect.name if effect else "Paint"
@@ -1128,6 +1173,8 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             self.status.text = "已保存：" + str(self.session.case.output) + ("\n旧结果备份：" + backup.name if backup else "")
             return True
         except Exception as exc:
+            if first_output:
+                self.session.case.output = None
             self.error(exc)
             return False
         finally:

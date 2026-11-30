@@ -103,6 +103,7 @@ def saved_annotation_status(case):
 class CaseSession:
     def __init__(self, changed=None):
         self.case = self.volume = self.work = self.doctor = self.editor_node = None
+        self.standalone = False
         self.fill_preview = None
         self.readonly_opacity = 0.35
         self.read_only = False
@@ -134,6 +135,7 @@ class CaseSession:
         for node in (self.editor_node, self.work, self.doctor, self.fill_preview, self.volume, self.view_transform):
             remove_node(node)
         self.case = self.work = self.doctor = self.volume = self.editor_node = None
+        self.standalone = False
         self.fill_preview = None
         self.readonly_opacity = 0.35
         self.doctor_frames = np.array([], dtype=int)
@@ -343,6 +345,33 @@ class CaseSession:
         finally:
             remove_node(temporary)
 
+    def load_standalone(self, image_path, segmentation_path=None):
+        """Edit an independent copy; defer output selection and disk writes."""
+        self.load_view(image_path,segmentation_path)
+        try:
+            self.standalone = True
+            self.read_only = False
+            self.case = SimpleNamespace(uid=Path(image_path).name,ranges=[],annotation_exempt=False,
+                output=None,image=Path(image_path).resolve(),
+                doctor=Path(segmentation_path).resolve() if segmentation_path else None,
+                warnings=[],note='',review_category='')
+            self.work = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLSegmentationNode','独立工作分割')
+            self.work.SetSaveWithScene(False)
+            self.work.CreateDefaultDisplayNodes()
+            if self.doctor is not None:
+                self.work.GetSegmentation().DeepCopy(self.doctor.GetSegmentation())
+            if not named_segments(self.work):
+                self.work.GetSegmentation().AddEmptySegment('','Segment_1',(0.5,0.7,0.5))
+            self.work.SetAndObserveTransformNodeID(self.view_transform.GetID())
+            self.work.SetReferenceImageGeometryParameterFromVolumeNode(self.volume)
+            self._enable_work_editor()
+            self.work.GetDisplayNode().SetVisibility(False)
+            # An unsaved imported work copy must participate in switch/close prompts.
+            self.dirty = True
+        except Exception:
+            self.close()
+            raise
+
     def load(self, case):
         if self.case:
             raise RuntimeError("请先关闭当前病例")
@@ -396,26 +425,30 @@ class CaseSession:
             self.work.GetStorageNode().SetFileName(str(case.output))
             self.work.SetReferenceImageGeometryParameterFromVolumeNode(self.volume)
             self.set_view_geometry(preset=True)
-            self.editor_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentEditorNode", "乳腺轮廓编辑参数")
-            self._configure_mask()
-            if not case.output.exists():
-                # Persist the empty work file immediately; no contour check is
-                # needed before the first stroke. Use the normal verified writer.
-                self.save()
-            self.dirty = False
-            segmentation = self.work.GetSegmentation()
-            for event in (slicer.vtkSegmentation.SegmentModified, slicer.vtkSegmentation.SegmentAdded,
-                          slicer.vtkSegmentation.SegmentRemoved, slicer.vtkSegmentation.SourceRepresentationModified):
-                self._observers.append((segmentation, segmentation.AddObserver(event, self._on_modified)))
-            self._observers.append((self.editor_node, self.editor_node.AddObserver(vtk.vtkCommand.ModifiedEvent, self._on_parameters)))
-            display = self.work.GetDisplayNode()
-            display.SetVisibility2DFill(True)
-            display.SetOpacity2DFill(0.8)
-            display.SetVisibility2DOutline(False)
-            display.SetVisibility3D(False)
+            self._enable_work_editor(persist_empty=not case.output.exists())
         except Exception:
             self.close()
             raise
+
+    def _enable_work_editor(self, persist_empty=False):
+        """Bind common editable lifecycle after a work segmentation is prepared."""
+        self.editor_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentEditorNode", "乳腺轮廓编辑参数")
+        self._configure_mask()
+        if persist_empty:
+            # Persist the empty work file immediately; no contour check is
+            # needed before the first stroke. Use the normal verified writer.
+            self.save()
+        self.dirty = False
+        segmentation = self.work.GetSegmentation()
+        for event in (slicer.vtkSegmentation.SegmentModified, slicer.vtkSegmentation.SegmentAdded,
+                      slicer.vtkSegmentation.SegmentRemoved, slicer.vtkSegmentation.SourceRepresentationModified):
+            self._observers.append((segmentation, segmentation.AddObserver(event, self._on_modified)))
+        self._observers.append((self.editor_node, self.editor_node.AddObserver(vtk.vtkCommand.ModifiedEvent, self._on_parameters)))
+        display = self.work.GetDisplayNode()
+        display.SetVisibility2DFill(True)
+        display.SetOpacity2DFill(0.8)
+        display.SetVisibility2DOutline(False)
+        display.SetVisibility3D(False)
 
     def _configure_mask(self):
         if not self.editor_node:
@@ -594,6 +627,13 @@ class CaseSession:
         return sorted(issues, key=lambda x: (x.frame, x.segment, x.kind))
 
     def save(self):
+        if self.standalone and self.case.output is None:
+            raise RuntimeError("请先选择工作分割输出文件")
+        if self.standalone:
+            output = Path(self.case.output).resolve()
+            sources = [self.case.image,self.case.doctor]
+            if any(source is not None and (output == source or (output.exists() and source.exists() and output.samefile(source))) for source in sources):
+                raise ValueError("请另选输出文件，不能覆盖源图像或源分割")
         self.enforce()
         if self.safety_error:
             raise RuntimeError(self.safety_error)

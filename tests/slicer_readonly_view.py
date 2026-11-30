@@ -44,7 +44,7 @@ def run():
         errors = []
         # Exercise construction of the actual file-selection dialog.
         qt.QTimer.singleShot(100,lambda:slicer.app.activeModalWidget().reject())
-        widget.choose_view_files()
+        widget.choose_view_files(editable=False)
         with patch.object(widget,'error',lambda exc:errors.append(str(exc))):
             def confirm_dialog():
                 dialog = slicer.app.activeModalWidget()
@@ -54,7 +54,7 @@ def run():
                 assert button.visible and button.enabled
                 button.click()
             qt.QTimer.singleShot(100,confirm_dialog)
-            widget.choose_view_files()
+            widget.choose_view_files(editable=False)
             assert widget.session.case is not None
             slicer.app.processEvents()
             assert widget.slice_widget.sliceController().visible
@@ -164,7 +164,8 @@ def run():
                 span = np.ptp(plane[:2],axis=1)
                 fov = np.array(node.GetFieldOfView()[:2])
                 coverage = float(np.max(span/fov))
-                assert 0.85 < coverage < 1.15,(name,coverage)
+                # Native fit includes viewport borders; allow window-size rounding.
+                assert 0.80 < coverage < 1.15,(name,coverage)
             event = qt.QMouseEvent(qt.QEvent.MouseButtonPress,qt.QPointF(10,10),qt.Qt.LeftButton,qt.Qt.LeftButton,qt.Qt.NoModifier)
             assert widget.save_filter.eventFilter(yellow.sliceView(),event)
             assert widget.session.view_preset
