@@ -4,18 +4,33 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+from scipy import ndimage as ndi
 import slicer
 import vtk
 import qt
-from vtk.util.numpy_support import vtk_to_numpy
+from vtk.util.numpy_support import vtk_to_numpy, numpy_to_vtk
 
 from .core import atomic_save, check_arrays, parse_ranges
+
+CORRECT_SPACING = (0.11, 0.11, 0.33)
 
 MASK_NAME = "__BreastContourEditableArea"
 
 
 def matrix_array(matrix):
     return np.array([[matrix.GetElement(i, j) for j in range(4)] for i in range(4)])
+
+
+def volume_world_matrix(volume):
+    matrix = vtk.vtkMatrix4x4()
+    volume.GetIJKToRASMatrix(matrix)
+    parent = volume.GetParentTransformNode()
+    if parent:
+        transform = vtk.vtkMatrix4x4()
+        if not parent.GetMatrixTransformToWorld(transform):
+            raise ValueError("不支持非线性显示变换")
+        vtk.vtkMatrix4x4.Multiply4x4(transform,matrix,matrix)
+    return matrix
 
 
 def named_segments(node, include_mask=False):
@@ -88,8 +103,11 @@ def saved_annotation_status(case):
 class CaseSession:
     def __init__(self, changed=None):
         self.case = self.volume = self.work = self.doctor = self.editor_node = None
+        self.fill_preview = None
+        self.readonly_opacity = 0.35
         self.read_only = False
         self.view_transform = None
+        self.view_preset = False
         self.view_equal = True
         self.view_spacing = None
         self.view_custom_spacing = None
@@ -113,14 +131,17 @@ class CaseSession:
             obj.RemoveObserver(tag)
         self._observers.clear()
         self._doctor_observed_node = None
-        for node in (self.editor_node, self.work, self.doctor, self.volume, self.view_transform):
+        for node in (self.editor_node, self.work, self.doctor, self.fill_preview, self.volume, self.view_transform):
             remove_node(node)
         self.case = self.work = self.doctor = self.volume = self.editor_node = None
+        self.fill_preview = None
+        self.readonly_opacity = 0.35
         self.doctor_frames = np.array([], dtype=int)
         self.dirty = False
         self.read_only = False
         self.view_transform = None
         self.view_spacing = self.view_custom_spacing = None
+        self.view_preset = False
         self.view_equal, self.view_ratio = True,1.0
         self.shape = None
         self._guard_pending = False
@@ -177,10 +198,12 @@ class CaseSession:
             vtk.vtkMatrix4x4.Multiply4x4(transform,matrix,matrix)
         return matrix
 
-    def set_view_geometry(self, equal=True, ratio=1.0, spacing=None):
+    def set_view_geometry(self, equal=True, ratio=1.0, spacing=None, preset=False):
         """Change display geometry only, in the volume's own axes about its center."""
-        if not self.read_only or self.volume is None:
-            raise RuntimeError("显示比例仅适用于只读查看")
+        if self.volume is None:
+            raise RuntimeError("请先加载图像")
+        if preset:
+            spacing, equal = CORRECT_SPACING,False
         ratio = float(ratio)
         if not np.isfinite(ratio) or not 0.01 <= ratio <= 100:
             raise ValueError("帧轴比例必须在 0.01–100 之间")
@@ -202,18 +225,21 @@ class CaseSession:
         local[:3,3] = center*(1-scale)
         display = original @ local @ np.linalg.inv(original)
         if self.view_transform is None:
-            self.view_transform = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLLinearTransformNode','只读显示比例（非真实尺寸）')
+            self.view_transform = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLLinearTransformNode','SonoContour 显示间距')
             self.view_transform.SetAttribute('SonoContour.DisplayOnly','1')
             self.view_transform.SetSaveWithScene(False)
             self.view_transform.SetHideFromEditors(True)
             self.volume.SetAndObserveTransformNodeID(self.view_transform.GetID())
             if self.doctor:
                 self.doctor.SetAndObserveTransformNodeID(self.view_transform.GetID())
+            if self.work:
+                self.work.SetAndObserveTransformNodeID(self.view_transform.GetID())
         transform = vtk.vtkMatrix4x4()
         for i in range(4):
             for j in range(4):
                 transform.SetElement(i,j,float(display[i,j]))
         self.view_transform.SetMatrixTransformToParent(transform)
+        self.view_preset = bool(preset)
         self.view_equal, self.view_ratio = bool(equal) and custom is None,ratio
         self.view_spacing = tuple(custom) if custom is not None else None
         if self.view_custom_spacing is None:
@@ -265,7 +291,7 @@ class CaseSession:
                     frames = np.flatnonzero(np.any(native == segment.GetLabelValue(), axis=(1,2)))
                     occupied.update(int(k)+labelmap.GetExtent()[4] for k in frames)
             self.doctor_frames = np.array(sorted(occupied),dtype=int)
-        self.set_view_geometry()
+        self.set_view_geometry(preset=True)
 
     def load_view_nodes(self, volume, segmentation=None):
         """Snapshot unsaved scene data without mutating or owning the sources."""
@@ -369,6 +395,7 @@ class CaseSession:
             self.work.AddDefaultStorageNode()
             self.work.GetStorageNode().SetFileName(str(case.output))
             self.work.SetReferenceImageGeometryParameterFromVolumeNode(self.volume)
+            self.set_view_geometry(preset=True)
             self.editor_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentEditorNode", "乳腺轮廓编辑参数")
             self._configure_mask()
             if not case.output.exists():
@@ -421,42 +448,96 @@ class CaseSession:
         if self.protect_doctor_display:
             self._restore_doctor_display(force_refresh=True)
 
+    def set_readonly_opacity(self, value):
+        if not self.read_only:
+            return
+        self.readonly_opacity = min(1.0,max(0.0,float(value)))
+        self._restore_doctor_display()
+
+    def set_temporary_fill(self, enabled):
+        if not self.read_only or self.doctor is None:
+            raise RuntimeError("临时填充仅用于含分割的只读查看")
+        if not enabled:
+            remove_node(self.fill_preview)
+            self.fill_preview = None
+            self._restore_doctor_display()
+            return
+        if self.fill_preview is not None:
+            return
+        preview = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLSegmentationNode','临时轮廓填充（不保存）')
+        try:
+            preview.SetSaveWithScene(False)
+            preview.SetHideFromEditors(True)
+            preview.GetSegmentation().DeepCopy(self.doctor.GetSegmentation())
+            preview.SetAndObserveTransformNodeID(self.doctor.GetTransformNodeID())
+            for sid in named_segments(self.doctor).values():
+                source = self.doctor.GetSegmentation().GetSegment(sid)
+                labelmap = source.GetRepresentation('Binary labelmap')
+                if labelmap is None or not labelmap.GetNumberOfPoints():
+                    continue
+                native = vtk_to_numpy(labelmap.GetPointData().GetScalars()).reshape(labelmap.GetDimensions()[::-1])
+                mask = np.asarray(native == source.GetLabelValue(),dtype=np.uint8)
+                # Fill only enclosed 2D holes in each original K frame. Never
+                # bridge open contours or connect shapes across adjacent frames.
+                for frame in range(mask.shape[0]):
+                    if mask[frame].any():
+                        mask[frame] = ndi.binary_fill_holes(mask[frame])
+                image = slicer.vtkOrientedImageData()
+                image.DeepCopy(labelmap)
+                image.GetPointData().SetScalars(numpy_to_vtk(mask.ravel(),deep=True,array_type=vtk.VTK_UNSIGNED_CHAR))
+                target = preview.GetSegmentation().GetSegment(sid)
+                target.SetLabelValue(1)
+                target.RemoveRepresentation('Closed surface')
+                target.AddRepresentation('Binary labelmap',image)
+            preview.CreateDefaultDisplayNodes()
+            self.fill_preview = preview
+            self._restore_doctor_display()
+        except Exception:
+            self.fill_preview = None
+            remove_node(preview)
+            self._restore_doctor_display()
+            raise
+
     def _restore_doctor_display(self, force_refresh=False):
         if self._doctor_display_busy or not self.doctor or not self.doctor.GetScene():
             return
         self._doctor_display_busy = True
         try:
-            self.doctor.CreateDefaultDisplayNodes()
-            display = self.doctor.GetDisplayNode()
-            old = display.StartModify()
-            try:
-                display.SetVisibility(self._doctor_visible)
-                if not self._doctor_visible:
-                    return
-                # The global eye alone cannot undo hidden segments, zero
-                # opacity, 2D visibility or a restriction to another slice view.
-                display.SetVisibility2D(True)
-                display.SetOpacity(1.0)
-                display.SetVisibility2DFill(True)
-                display.SetOpacity2DFill(0.35)
-                display.SetVisibility2DOutline(False)
-                display.SetVisibility3D(False)
-                display.SetPreferredDisplayRepresentationName2D("Binary labelmap")
-                if display.GetNumberOfViewNodeIDs():
-                    display.RemoveAllViewNodeIDs()
-                segmentation = self.doctor.GetSegmentation()
-                for index in range(segmentation.GetNumberOfSegments()):
-                    sid = segmentation.GetNthSegmentID(index)
-                    if not display.GetSegmentVisibility(sid):
-                        display.SetSegmentVisibility(sid, True)
-                    if not display.GetSegmentVisibility2DFill(sid):
-                        display.SetSegmentVisibility2DFill(sid, True)
-                    if display.GetSegmentOpacity2DFill(sid) != 1.0:
-                        display.SetSegmentOpacity2DFill(sid, 1.0)
-            finally:
-                display.EndModify(old)
-            if force_refresh:
-                display.Modified()
+            for node,visible in ((self.doctor,self._doctor_visible and self.fill_preview is None),
+                                 (self.fill_preview,self._doctor_visible)):
+                if node is None or not node.GetScene():
+                    continue
+                node.CreateDefaultDisplayNodes()
+                display = node.GetDisplayNode()
+                old = display.StartModify()
+                try:
+                    display.SetVisibility(visible)
+                    if not visible:
+                        continue
+                    # The global eye alone cannot undo hidden segments, zero
+                    # opacity, 2D visibility or a restriction to another slice view.
+                    display.SetVisibility2D(True)
+                    display.SetOpacity(1.0)
+                    display.SetVisibility2DFill(True)
+                    display.SetOpacity2DFill(self.readonly_opacity if self.read_only else 0.35)
+                    display.SetVisibility2DOutline(False)
+                    display.SetVisibility3D(False)
+                    display.SetPreferredDisplayRepresentationName2D("Binary labelmap")
+                    if display.GetNumberOfViewNodeIDs():
+                        display.RemoveAllViewNodeIDs()
+                    segmentation = node.GetSegmentation()
+                    for index in range(segmentation.GetNumberOfSegments()):
+                        sid = segmentation.GetNthSegmentID(index)
+                        if not display.GetSegmentVisibility(sid):
+                            display.SetSegmentVisibility(sid, True)
+                        if not display.GetSegmentVisibility2DFill(sid):
+                            display.SetSegmentVisibility2DFill(sid, True)
+                        if display.GetSegmentOpacity2DFill(sid) != 1.0:
+                            display.SetSegmentOpacity2DFill(sid, 1.0)
+                finally:
+                    display.EndModify(old)
+                if force_refresh:
+                    display.Modified()
         finally:
             self._doctor_display_busy = False
 
@@ -488,8 +569,11 @@ class CaseSession:
     def enforce(self):
         if self.read_only:
             raise RuntimeError("只读查看不允许编辑、检查或保存")
-        if self.work.GetParentTransformNode() or self.volume.GetParentTransformNode():
-            raise ValueError("第一版不支持病例上的空间变换，请重新打开病例")
+        for node in (self.volume,self.work,self.doctor):
+            if node and node.GetParentTransformNode() is not self.view_transform:
+                raise ValueError("病例上的空间变换被更改，请重新打开病例")
+        if self.view_transform and self.view_transform.GetParentTransformNode():
+            raise ValueError("显示变换的父变换被更改，请重新打开病例")
         self.validate_geometry(self.work)
         return False
 
@@ -523,7 +607,15 @@ class CaseSession:
         clone = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", "轮廓保存副本")
         clone.SetHideFromEditors(True)
         clone.GetSegmentation().DeepCopy(self.work.GetSegmentation())
-        clone.SetReferenceImageGeometryParameterFromVolumeNode(self.volume)
+        # The clone is saved without the display transform. Serialize the
+        # original voxel geometry rather than the transformed world geometry.
+        reference = slicer.vtkOrientedImageData()
+        matrix = vtk.vtkMatrix4x4()
+        self.volume.GetIJKToRASMatrix(matrix)
+        reference.SetGeometryFromImageToWorldMatrix(matrix)
+        reference.SetExtent(self.volume.GetImageData().GetExtent())
+        clone.GetSegmentation().SetConversionParameter('Reference image geometry',
+            slicer.vtkSegmentationConverter.SerializeImageGeometry(reference))
         try:
             def write(path):
                 # AddDefaultStorageNode owns/releases the native factory reference.

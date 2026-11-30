@@ -28,6 +28,10 @@ def verify(widget, image, segmentation):
     session.volume.GetIJKToRASMatrix(original)
     original = matrix_array(original)
     array_hash = hashlib.sha256(slicer.util.arrayFromVolume(session.volume)).hexdigest()
+    assert session.view_preset
+    assert slicer.app.layoutManager().layout == slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView
+    np.testing.assert_allclose(np.linalg.norm(matrix_array(session.view_matrix())[:3,:3],axis=0),[0.11,0.11,0.33])
+    widget.view_aspect.setCurrentIndex(3)  # Explicit equal-voxel mode is retained.
     spacing = np.linalg.norm(original[:3,:3],axis=0)
     center = np.append((np.array(session.shape[::-1])-1)/2,1)
     np.testing.assert_allclose(np.linalg.norm(matrix_array(session.view_matrix())[:3,:3],axis=0),[spacing[0]]*3)
@@ -80,11 +84,11 @@ def verify(widget, image, segmentation):
     widget.view_aspect.setCurrentIndex(1)
     np.testing.assert_allclose(matrix_array(session.view_matrix()),original,atol=1e-10)
     assert not widget.view_ratio.enabled
-    widget.view_aspect.setCurrentIndex(0)
+    widget.view_aspect.setCurrentIndex(3)
     widget.view_ratio.setValue(1)
     # Absolute per-axis spacing overrides the header, with eight decimals.
     widget.view_aspect.setCurrentIndex(2)
-    np.testing.assert_allclose([field.value for field in widget.view_spacing_inputs],spacing,rtol=0,atol=1e-8)
+    np.testing.assert_allclose([field.value for field in widget.view_spacing_inputs],[0.11,0.11,0.33],rtol=0,atol=1e-8)
     requested = (0.08550336,0.08550336,0.12)
     previous_display = matrix_array(session.view_matrix()).copy()
     for field,value in zip(widget.view_spacing_inputs,requested):
@@ -108,7 +112,7 @@ def verify(widget, image, segmentation):
     np.testing.assert_allclose(matrix_array(session.view_matrix()),original,atol=1e-10)
     widget.view_aspect.setCurrentIndex(2)
     np.testing.assert_allclose(np.linalg.norm(matrix_array(session.view_matrix())[:3,:3],axis=0),requested,rtol=0,atol=1e-10)
-    widget.view_aspect.setCurrentIndex(0)
+    widget.view_aspect.setCurrentIndex(3)
     # Native orientation selection is not forced back to the original plane.
     viewer.activate('Red')
     viewer.views['Red'].mrmlSliceNode().SetOrientationToSagittal()

@@ -40,6 +40,9 @@ def run():
         qt.QTimer.singleShot(100,confirm)
         widget.choose_scene_view()
         assert widget.session.case is not None and widget.session.read_only
+        assert widget.session.view_preset
+        assert slicer.app.layoutManager().layout == slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView
+        np.testing.assert_allclose(np.linalg.norm(matrix_array(widget.session.view_matrix())[:3,:3],axis=0),(0.11,0.11,0.33))
         assert widget.session.volume is not volume and widget.session.doctor is not segmentation
         np.testing.assert_array_equal(slicer.util.arrayFromVolume(widget.session.volume),pixels)
         assert widget.session.doctor_frames.tolist() == [2]

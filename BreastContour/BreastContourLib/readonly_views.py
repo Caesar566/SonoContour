@@ -5,11 +5,41 @@ import vtk
 from .runtime import matrix_array
 
 
+def fit_slice(view):
+    # FitSliceToAll may recenter the slice along its normal as well as zoom.
+    # Preserve the selected plane while adjusting the viewport.
+    logic = view.sliceLogic()
+    offset = logic.GetSliceOffset()
+    logic.FitSliceToAll()
+    logic.SetSliceOffset(offset)
+
+
+def configure_slice(view, matrix, axis, position):
+    """Shared orientation for viewing and annotation companion planes."""
+    basis = matrix_array(matrix)[:3,:3]
+    basis /= np.linalg.norm(basis,axis=0)
+    transverse = 1 if axis == 0 else 0
+    point = matrix.MultiplyPoint((*position,1))
+    node = view.mrmlSliceNode()
+    node.SetSliceToRASByNTP(*(list(basis[:,axis])+list(basis[:,transverse])+list(point[:3])+[0]))
+    orientation = node.GetSliceToRAS()
+    for row in range(3):
+        for col in (1,2):
+            orientation.SetElement(row,col,-orientation.GetElement(row,col))
+    if axis == 0:
+        right = [orientation.GetElement(row,0) for row in range(3)]
+        up = [orientation.GetElement(row,1) for row in range(3)]
+        for row in range(3):
+            orientation.SetElement(row,0,up[row])
+            orientation.SetElement(row,1,-right[row])
+    node.UpdateMatrices()
+
+
 class ReadOnlyViews:
     NAMES = ('Red','Yellow','Green')
     AXES = (2,0,1)
     LABELS = ('I / Sagittal','J / Coronal','K / 原始帧')
-    LAYOUT = 1501
+    LAYOUT = slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView
 
     def __init__(self, widget):
         self.widget = widget
@@ -25,16 +55,7 @@ class ReadOnlyViews:
             self.session.view_indices['Red'][2] = 0
         self.positions = self.session.view_indices
         manager = slicer.app.layoutManager()
-        layout = manager.layoutLogic().GetLayoutNode()
-        if not layout.IsLayoutDescription(self.LAYOUT):
-            xml = '<layout type="horizontal">'
-            for name, orientation in zip(self.NAMES,('Axial','Sagittal','Coronal')):
-                xml += ('<item><view class="vtkMRMLSliceNode" singletontag="'+name+'">'
-                        '<property name="orientation" action="default">'+orientation+'</property>'
-                        '<property name="viewlabel" action="default">'+name[0]+'</property>'
-                        '</view></item>')
-            layout.AddLayoutDescription(self.LAYOUT,xml+'</layout>')
-        manager.setLayout(self.LAYOUT)
+        manager.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
         self.views = {name:manager.sliceWidget(name) for name in self.NAMES}
         for name, view in self.views.items():
             self.widget.style_annotation(view.sliceView().cornerAnnotation())
@@ -72,35 +93,16 @@ class ReadOnlyViews:
         self.busy = True
         try:
             matrix = self.session.view_matrix()
-            basis = matrix_array(matrix)[:3,:3]
-            basis /= np.linalg.norm(basis,axis=0)
             for name, view in self.views.items():
-                axis = self.axes[name]
-                transverse = 1 if axis == 0 else 0
-                point = matrix.MultiplyPoint((*self.positions[name],1))
-                node = view.mrmlSliceNode()
-                node.SetSliceToRASByNTP(*(list(basis[:,axis])+list(basis[:,transverse])+list(point[:3])+[0]))
-                orientation = node.GetSliceToRAS()
-                for row in range(3):
-                    for col in (1,2):
-                        orientation.SetElement(row,col,-orientation.GetElement(row,col))
-                if axis == 0:
-                    # Rotate displayed content clockwise: old screen-right
-                    # becomes screen-down; the slice normal is unchanged.
-                    right = [orientation.GetElement(row,0) for row in range(3)]
-                    up = [orientation.GetElement(row,1) for row in range(3)]
-                    for row in range(3):
-                        orientation.SetElement(row,0,up[row])
-                        orientation.SetElement(row,1,-right[row])
-                node.UpdateMatrices()
-                view.sliceLogic().FitSliceToAll()
+                configure_slice(view,matrix,self.axes[name],self.positions[name])
+                fit_slice(view)
         finally:
             self.busy = False
 
-    def apply_geometry(self, equal, ratio, spacing=None):
+    def apply_geometry(self, equal, ratio, spacing=None, preset=False):
         self.busy = True
         try:
-            self.session.set_view_geometry(equal,ratio,spacing)
+            self.session.set_view_geometry(equal,ratio,spacing,preset)
         finally:
             self.busy = False
         self.configure()
@@ -178,7 +180,7 @@ class ReadOnlyViews:
             annotation = view.sliceView().cornerAnnotation()
             annotation.SetMaximumFontSize(16)
             annotation.SetText(vtk.vtkCornerAnnotation.UpperLeft,title+'\n'+('▶ ' if name == self.active else '')+self.LABELS[self.axes[name]])
-            annotation.SetText(vtk.vtkCornerAnnotation.UpperRight,'显示比例调整，非真实尺寸' if self.session.view_equal or self.session.view_spacing is not None else '原始比例 · 位置单位 mm')
+            annotation.SetText(vtk.vtkCornerAnnotation.UpperRight,'正确距离 0.11 / 0.11 / 0.33 mm' if self.session.view_preset else ('自定义显示间距' if self.session.view_spacing is not None else ('等体素显示' if self.session.view_equal else '原始比例 · 位置单位 mm')))
             view.sliceView().scheduleRender()
 
     def go_to(self, index):

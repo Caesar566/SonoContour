@@ -9,7 +9,7 @@ import slicer
 import vtk
 from slicer.ScriptedLoadableModule import ScriptedLoadableModule, ScriptedLoadableModuleWidget
 
-from BreastContourLib.readonly_views import ReadOnlyViews
+from BreastContourLib.readonly_views import ReadOnlyViews, configure_slice, fit_slice
 from BreastContourLib.core import discover_cases
 from BreastContourLib.runtime import CaseSession, named_segments, annotation_status, saved_annotation_status
 
@@ -44,6 +44,8 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self._updating = False
         self._brush_busy = False
         self._loading = False
+        self._fit_generation = 0
+        self._annotation_side_views = []
         self._readonly_views = None
         self._slice_observer = None
         self._wheel_observers = []
@@ -133,7 +135,9 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self.view_direction.connect('currentIndexChanged(int)',self.view_direction_changed)
         view_form.addRow('当前切片视图',self.view_direction)
         self.view_aspect = qt.QComboBox()
-        self.view_aspect.addItems(['等体素显示','原始比例','自定义间距'])
+        self.view_aspect.minimumContentsLength = 12
+        self.view_aspect.sizeAdjustPolicy = qt.QComboBox.AdjustToMinimumContentsLengthWithIcon
+        self.view_aspect.addItems(['正确距离（0.11 / 0.11 / 0.33 mm）','原始比例','自定义间距','等体素显示'])
         self.view_aspect.connect('currentIndexChanged(int)',self.view_geometry_changed)
         view_form.addRow('查看比例',self.view_aspect)
         self.view_ratio = qt.QDoubleSpinBox()
@@ -157,12 +161,11 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self.apply_spacing_button = qt.QPushButton('应用自定义间距')
         self.apply_spacing_button.connect('clicked()',self.view_geometry_changed)
         view_form.addRow(self.apply_spacing_button)
-        warning = qt.QLabel('显示比例调整，不作为真实尺寸依据。原生切片条单位为 mm，左侧索引为整数。')
+        warning = qt.QLabel('默认间距 X/Y/Z = 0.11 / 0.11 / 0.33 mm。原生切片条单位为 mm，索引为整数；原始文件不改写。')
         warning.wordWrap = True
         warning.setSizePolicy(qt.QSizePolicy.Ignored,qt.QSizePolicy.Preferred)
         view_form.addRow(warning)
         self.view_options.visible = False
-        panel_layout.addWidget(self.view_options)
         self.frame_spin.setSizePolicy(qt.QSizePolicy.Ignored,qt.QSizePolicy.Fixed)
 
         brush_row = qt.QFormLayout()
@@ -195,6 +198,24 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self.doctor_visible.connect("toggled(bool)", self.set_doctor_visible)
         panel_layout.addWidget(self.doctor_visible)
 
+        self.readonly_display_controls = qt.QWidget()
+        display_layout = qt.QVBoxLayout(self.readonly_display_controls)
+        display_layout.setContentsMargins(0,0,0,0)
+        self.readonly_opacity_label = qt.QLabel('分割不透明度：35%')
+        display_layout.addWidget(self.readonly_opacity_label)
+        self.readonly_opacity_slider = qt.QSlider(qt.Qt.Horizontal)
+        self.readonly_opacity_slider.setRange(0,100)
+        self.readonly_opacity_slider.setValue(35)
+        self.readonly_opacity_slider.setToolTip('0% 完全透明，100% 完全不透明；临时填充也使用此设置。')
+        self.readonly_opacity_slider.connect('valueChanged(int)',self.readonly_opacity_changed)
+        display_layout.addWidget(self.readonly_opacity_slider)
+        self.temporary_fill_button = qt.QPushButton('临时填充轮廓（不保存）')
+        self.temporary_fill_button.setCheckable(True)
+        self.temporary_fill_button.connect('toggled(bool)',self.temporary_fill_changed)
+        display_layout.addWidget(self.temporary_fill_button)
+        self.readonly_display_controls.visible = False
+        panel_layout.addWidget(self.readonly_display_controls)
+
         self.editor = slicer.qMRMLSegmentEditorWidget()
         self.empty_editor_node = slicer.vtkMRMLSegmentEditorNode()
         self.editor.setMRMLSegmentEditorNode(self.empty_editor_node)
@@ -223,6 +244,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self.status.textFormat = qt.Qt.PlainText
         panel_layout.addWidget(self.status)
         panel_layout.addWidget(self.editor)
+        panel_layout.addWidget(self.view_options)
         self.issue_list = qt.QListWidget()
         self.issue_list.minimumHeight = 160
         panel_layout.addWidget(self.issue_list)
@@ -268,6 +290,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
                 self.editor.setActiveEffectByName("Paint")
 
     def exit(self):
+        self._fit_generation += 1
         self.close_readonly_views()
         self._auto_import_timer.stop()
         self.end_space_smart()
@@ -454,20 +477,31 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
 
     def set_view_mode_controls(self):
         readonly = self.session.read_only
-        self.view_options.visible = readonly
-        if readonly:
-            old = self.view_aspect.blockSignals(True)
-            self.view_aspect.setCurrentIndex(2 if self.session.view_spacing is not None else (0 if self.session.view_equal else 1))
-            self.view_aspect.blockSignals(old)
-            old = self.view_ratio.blockSignals(True)
-            self.view_ratio.setValue(self.session.view_ratio)
-            self.view_ratio.blockSignals(old)
-            self.view_ratio.enabled = self.session.view_equal
-            for control,value in zip(self.view_spacing_inputs,self.session.view_custom_spacing):
-                control.setValue(value)
-                control.enabled = self.session.view_spacing is not None
-            self.apply_spacing_button.enabled = self.session.view_spacing is not None
-        else:
+        self.readonly_display_controls.visible = readonly
+        self.readonly_display_controls.enabled = self.session.doctor is not None
+        old = self.temporary_fill_button.blockSignals(True)
+        self.temporary_fill_button.checked = self.session.fill_preview is not None
+        self.temporary_fill_button.blockSignals(old)
+        self.temporary_fill_button.text = '取消临时填充' if self.session.fill_preview is not None else '临时填充轮廓（不保存）'
+        old = self.readonly_opacity_slider.blockSignals(True)
+        self.readonly_opacity_slider.setValue(round(self.session.readonly_opacity*100))
+        self.readonly_opacity_slider.blockSignals(old)
+        self.readonly_opacity_label.text = f'分割不透明度：{self.readonly_opacity_slider.value}%'
+        self.view_options.visible = True
+        self.view_direction.visible = readonly
+        self.view_options.layout().labelForField(self.view_direction).visible = readonly
+        old = self.view_aspect.blockSignals(True)
+        self.view_aspect.setCurrentIndex(0 if self.session.view_preset else (3 if self.session.view_equal else (2 if self.session.view_spacing is not None else 1)))
+        self.view_aspect.blockSignals(old)
+        old = self.view_ratio.blockSignals(True)
+        self.view_ratio.setValue(self.session.view_ratio)
+        self.view_ratio.blockSignals(old)
+        self.view_ratio.enabled = self.session.view_equal
+        for control,value in zip(self.view_spacing_inputs,self.session.view_custom_spacing):
+            control.setValue(value)
+            control.enabled = self.view_aspect.currentIndex == 2
+        self.apply_spacing_button.enabled = self.view_aspect.currentIndex == 2
+        if not readonly:
             self.frame_spin.setPrefix('帧索引 ')
             for control in (self.frame_spin,self.frame_slider,self.previous_frame,self.next_frame):
                 control.enabled = True
@@ -483,14 +517,28 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             self._readonly_views.activate(ReadOnlyViews.NAMES[index])
 
     def view_geometry_changed(self, *args):
-        self.view_ratio.enabled = self.view_aspect.currentIndex == 0
+        self.view_ratio.enabled = self.view_aspect.currentIndex == 3
         custom = self.view_aspect.currentIndex == 2
         for control in self.view_spacing_inputs:
             control.enabled = custom
         self.apply_spacing_button.enabled = custom
+        values = tuple(control.value for control in self.view_spacing_inputs) if custom else None
+        arguments = (self.view_aspect.currentIndex == 3,self.view_ratio.value,values,self.view_aspect.currentIndex == 0)
         if self._readonly_views:
-            values = tuple(control.value for control in self.view_spacing_inputs) if custom else None
-            self._readonly_views.apply_geometry(self.view_aspect.currentIndex == 0,self.view_ratio.value,values)
+            self._readonly_views.apply_geometry(*arguments)
+        elif self.session.volume and not self._loading:
+            frame = self._frame
+            self.end_space_smart()
+            effect = self.editor.activeEffect()
+            restore = effect.name if effect else ''
+            self.editor.setActiveEffectByName('')
+            try:
+                self.session.set_view_geometry(*arguments)
+                self.attach_view()
+                self.go_to_frame(frame)
+            finally:
+                self.editor.setActiveEffectByName(restore)
+                self.on_effect_changed()
 
     def close_readonly_views(self):
         if self._readonly_views:
@@ -652,10 +700,12 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             slicer.app.restoreOverrideCursor()
 
     def detach(self):
+        self._fit_generation += 1
         self.close_readonly_views()
         self.end_space_smart()
         self.remove_frame_wheel_observers()
         self.clear_overlay()
+        self._annotation_side_views = []
         if self._slice_observer:
             self._slice_observer[0].RemoveObserver(self._slice_observer[1])
             self._slice_observer = None
@@ -694,36 +744,37 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
     def attach_view(self):
         self.close_readonly_views()
         if self.session.read_only:
+            self._annotation_side_views = []
             self._readonly_views = ReadOnlyViews(self)
+            self.schedule_fit_views()
             return
         self.remove_frame_wheel_observers()
         manager = slicer.app.layoutManager()
-        manager.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutOneUpRedSliceView)
-        self.slice_widget = manager.sliceWidget("Red")
-        self.slice_widget.sliceController().setVisible(True)
-        annotation = self.slice_widget.sliceView().cornerAnnotation()
-        self.style_annotation(annotation)
+        manager.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
+        self.slice_widget = manager.sliceWidget('Red')
+        self._annotation_side_views = [manager.sliceWidget(name).sliceView() for name in ('Yellow','Green')]
         slicer.util.setSliceViewerLayers(background=self.session.volume)
         self.set_doctor_visible(self.doctor_visible.checked)
-        node = self.slice_widget.mrmlSliceNode()
-        matrix = vtk.vtkMatrix4x4()
-        self.session.volume.GetIJKToRASMatrix(matrix)
-        normal = [matrix.GetElement(i, 2) / self.session.volume.GetSpacing()[2] for i in range(3)]
-        transverse = [matrix.GetElement(i, 0) / self.session.volume.GetSpacing()[0] for i in range(3)]
-        center = matrix.MultiplyPoint(((self.session.shape[2]-1)/2, (self.session.shape[1]-1)/2, 0, 1))
+        matrix = self.session.view_matrix()
+        center = [(dimension-1)/2 for dimension in self.session.shape[::-1]]
         self._updating = True
-        node.SetSliceToRASByNTP(*(normal + transverse + list(center[:3]) + [0]))
-        # Reverse screen-up while keeping screen-right fixed. Reverse the
-        # viewing normal too to retain an orthonormal slice coordinate frame.
-        # Only the view changes; image/segmentation IJK geometry stays intact.
-        orientation = node.GetSliceToRAS()
-        for row in range(3):
-            for column in (1, 2):
-                orientation.SetElement(row, column, -orientation.GetElement(row, column))
-        node.UpdateMatrices()
-        self._plane = [[node.GetSliceToRAS().GetElement(i, j) for j in range(3)] for i in range(3)]
-        self._updating = False
-        self.slice_widget.sliceLogic().FitSliceToAll()
+        try:
+            for name,axis in zip(ReadOnlyViews.NAMES,ReadOnlyViews.AXES):
+                view = manager.sliceWidget(name)
+                view.sliceController().setVisible(True)
+                self.style_annotation(view.sliceView().cornerAnnotation())
+                position = center.copy()
+                if axis == 2:
+                    position[2] = 0
+                configure_slice(view,matrix,axis,position)
+                if name != 'Red':
+                    view.sliceView().cornerAnnotation().SetText(vtk.vtkCornerAnnotation.UpperLeft,'仅供观察 · 在红色原始帧面标注')
+                fit_slice(view)
+            node = self.slice_widget.mrmlSliceNode()
+            self._plane = [[node.GetSliceToRAS().GetElement(i,j) for j in range(3)] for i in range(3)]
+        finally:
+            self._updating = False
+        self.schedule_fit_views()
         if self._slice_observer:
             self._slice_observer[0].RemoveObserver(self._slice_observer[1])
         self._slice_observer = (node, node.AddObserver(vtk.vtkCommand.ModifiedEvent, self.on_slice_changed))
@@ -734,6 +785,32 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             self._wheel_event_tags[event] = tag
         target = min((r.start for r in self.session.case.ranges if r.start < self.session.shape[0]), default=0)
         self.go_to_frame(target)
+
+    def schedule_fit_views(self):
+        # Import changes panel geometry and view sizes. Fit after Qt has laid
+        # out the final widgets, rather than using the previous viewport size.
+        self._fit_generation += 1
+        generation, volume = self._fit_generation,self.session.volume
+        def fit():
+            if generation != self._fit_generation or self.session.volume is not volume or not volume or not volume.GetScene():
+                return
+            previous = self._updating
+            self._updating = True
+            controller = self._readonly_views
+            if controller:
+                controller.busy = True
+            try:
+                manager = slicer.app.layoutManager()
+                for name in ReadOnlyViews.NAMES:
+                    view = manager.sliceWidget(name)
+                    if view and view.isVisible():
+                        fit_slice(view)
+            finally:
+                self._updating = previous
+                if controller:
+                    controller.busy = False
+        qt.QTimer.singleShot(0,fit)
+        qt.QTimer.singleShot(100,fit)
 
     def remove_frame_wheel_observers(self):
         for interactor, tag in self._wheel_observers:
@@ -764,7 +841,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self._updating = True
         try:
             matrix = vtk.vtkMatrix4x4()
-            self.session.volume.GetIJKToRASMatrix(matrix)
+            matrix.DeepCopy(self.session.view_matrix())
             point = matrix.MultiplyPoint((0, 0, frame, 1))
             node = self.slice_widget.mrmlSliceNode()
             normal = [node.GetSliceToRAS().GetElement(i, 2) for i in range(3)]
@@ -791,7 +868,7 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             node.UpdateMatrices()
             self._updating = False
         inverse = vtk.vtkMatrix4x4()
-        self.session.volume.GetRASToIJKMatrix(inverse)
+        vtk.vtkMatrix4x4.Invert(self.session.view_matrix(),inverse)
         ijk = inverse.MultiplyPoint(tuple(slice_matrix.GetElement(i, 3) for i in range(3)) + (1,))
         self.go_to_frame(round(ijk[2]))
 
@@ -828,6 +905,10 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
         self.slice_widget.sliceView().scheduleRender()
 
     def clear_overlay(self):
+        for view in self._annotation_side_views:
+            view.cornerAnnotation().SetText(vtk.vtkCornerAnnotation.UpperLeft,'')
+            view.cornerAnnotation().SetText(vtk.vtkCornerAnnotation.UpperRight,'')
+            view.scheduleRender()
         if hasattr(self, "slice_widget"):
             annotation = self.slice_widget.sliceView().cornerAnnotation()
             annotation.SetText(vtk.vtkCornerAnnotation.UpperLeft, "")
@@ -940,12 +1021,31 @@ class BreastContourWidget(ScriptedLoadableModuleWidget):
             effect.setCommonParameter("BrushSphere", 0)
             effect.setCommonParameter("EditIn3DViews", 0)
             effect.setCommonParameter("BrushPixelMode", 0)
-            effect.setCommonParameter("BrushAbsoluteDiameter", pixels * self.session.volume.GetSpacing()[0])
+            effect.setCommonParameter("BrushAbsoluteDiameter", pixels * sum(self.session.view_matrix().GetElement(i,0)**2 for i in range(3))**0.5)
             effect.setParameter("ColorSmudge", 0)
             if effect.name == "Erase":
                 effect.setParameter("EraseAllSegments", 0)
         finally:
             self._brush_busy = False
+
+    def readonly_opacity_changed(self, value):
+        self.readonly_opacity_label.text = f'分割不透明度：{value}%'
+        self.session.set_readonly_opacity(value/100.0)
+
+    def temporary_fill_changed(self, enabled):
+        if not self.session.read_only:
+            return
+        slicer.app.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+            self.session.set_temporary_fill(enabled)
+            self.temporary_fill_button.text = '取消临时填充' if enabled else '临时填充轮廓（不保存）'
+        except Exception as exc:
+            old = self.temporary_fill_button.blockSignals(True)
+            self.temporary_fill_button.checked = self.session.fill_preview is not None
+            self.temporary_fill_button.blockSignals(old)
+            self.error(exc)
+        finally:
+            slicer.app.restoreOverrideCursor()
 
     def set_doctor_visible(self, visible):
         self.session.set_doctor_visibility(visible)
@@ -1051,6 +1151,15 @@ class SaveKeyFilter(qt.QObject):
     def eventFilter(self, obj, event):
         kind = event.type()
         widget = self.widget
+        if widget._active and not widget.session.read_only and widget.session.case:
+            drawing = (kind in (qt.QEvent.MouseButtonPress,qt.QEvent.MouseButtonRelease,qt.QEvent.MouseButtonDblClick) and event.button() == qt.Qt.LeftButton) or (kind == qt.QEvent.MouseMove and bool(event.buttons() & qt.Qt.LeftButton))
+            if drawing and widget.editor.activeEffect():
+                target = obj
+                while target is not None:
+                    if target in widget._annotation_side_views:
+                        event.accept()
+                        return True
+                    target = target.parent()
         # Release may arrive after focus moved or a dialog/module opened.
         if widget._space_smart:
             if kind in (qt.QEvent.ApplicationDeactivate, qt.QEvent.WindowDeactivate):

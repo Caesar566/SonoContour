@@ -22,7 +22,7 @@ def wait_events(ms=80):
 
 
 def xy_for(widget,y,x):
-    matrix=vtk.vtkMatrix4x4();widget.session.volume.GetIJKToRASMatrix(matrix)
+    matrix=vtk.vtkMatrix4x4();matrix.DeepCopy(widget.session.view_matrix())
     ras=matrix.MultiplyPoint((x,y,widget._frame,1))
     inverse=vtk.vtkMatrix4x4();inverse.DeepCopy(widget.slice_widget.mrmlSliceNode().GetXYToRAS());inverse.Invert()
     xy=inverse.MultiplyPoint(ras)
@@ -30,8 +30,14 @@ def xy_for(widget,y,x):
 
 
 def event_at(widget,y,x,event):
-    interactor=widget.slice_widget.sliceView().interactor()
-    interactor.SetEventPosition(*xy_for(widget,y,x));interactor.InvokeEvent(event)
+    view = widget.slice_widget.sliceView()
+    position = xy_for(widget,y,x)
+    # In a multi-view layout, real Qt hover events must target the same view
+    # as injected VTK events (VTK's Y axis runs upwards).
+    qt.QCursor.setPos(view.mapToGlobal(qt.QPoint(position[0],view.height-1-position[1])))
+    slicer.app.processEvents()
+    interactor = view.interactor()
+    interactor.SetEventPosition(*position);interactor.InvokeEvent(event)
 
 
 def undo():
@@ -55,7 +61,7 @@ def temporary_smart(widget):
         assert widget._space_smart
         assert widget.editor.activeEffect().name == 'SmartContour'
         effect = widget.editor.activeEffect().self()
-        assert effect.candidate is not None and effect.candidate.valid
+        assert effect.candidate is not None and effect.candidate.valid, (previous,widget._frame,effect.xy,effect.context(widget.slice_widget),effect.view.mrmlSliceNode().GetName() if effect.view else None,effect.candidate.reason if effect.candidate else None,widget.status.text)
         space_key(widget,qt.QEvent.KeyRelease,True)
         space_key(widget,qt.QEvent.KeyPress,True)
         assert widget._space_smart and widget._space_restore_effect == previous
@@ -136,8 +142,8 @@ def bind(widget):
     widget.frame_slider.setRange(0,widget.session.shape[0]-1)
     widget.attach_view()
     # Display correction must be a vertical flip only, with original IJK intact.
-    matrix = vtk.vtkMatrix4x4();widget.session.volume.GetIJKToRASMatrix(matrix)
-    spacing = widget.session.volume.GetSpacing()
+    matrix = vtk.vtkMatrix4x4();matrix.DeepCopy(widget.session.view_matrix())
+    spacing = [sum(matrix.GetElement(i,j)**2 for i in range(3))**0.5 for j in range(3)]
     normal = [matrix.GetElement(i,2)/spacing[2] for i in range(3)]
     transverse = [matrix.GetElement(i,0)/spacing[0] for i in range(3)]
     reference = slicer.vtkMRMLSliceNode()

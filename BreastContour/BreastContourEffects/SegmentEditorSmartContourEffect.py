@@ -1,5 +1,6 @@
 """Hover-only preview and undoable single-slice pixel contour addition."""
 from pathlib import Path
+from BreastContourLib.runtime import volume_world_matrix
 import numpy as np
 import qt
 import slicer
@@ -115,17 +116,25 @@ class SegmentEditorSmartContourEffect(AbstractScriptedSegmentEditorEffect):
         sid = node.GetSelectedSegmentID()
         if volume is None or segmentation is None or not sid:
             return None
-        if volume.GetParentTransformNode() or segmentation.GetParentTransformNode():
+        parent = volume.GetParentTransformNode()
+        if parent is not segmentation.GetParentTransformNode():
+            return None
+        if parent and parent.GetAttribute('SonoContour.DisplayOnly') != '1':
             return None
         inverse = vtk.vtkMatrix4x4()
-        volume.GetRASToIJKMatrix(inverse)
+        vtk.vtkMatrix4x4.Invert(volume_world_matrix(volume),inverse)
         slice_matrix = view.mrmlSliceNode().GetSliceToRAS()
+        world = volume_world_matrix(volume)
+        frame_normal = np.array([world.GetElement(i,2) for i in range(3)])
+        plane_normal = np.array([slice_matrix.GetElement(i,2) for i in range(3)])
+        if abs(float(np.dot(frame_normal,plane_normal))) < 0.9999*np.linalg.norm(frame_normal)*np.linalg.norm(plane_normal):
+            return None
         ijk = inverse.MultiplyPoint(tuple(slice_matrix.GetElement(i,3) for i in range(3))+(1,))
         frame = int(round(ijk[2]))
         image = volume.GetImageData()
         if image is None or not (0 <= frame < image.GetDimensions()[2]):
             return None
-        return (volume.GetID(), image.GetMTime(), frame, segmentation.GetID(), str(sid))
+        return (volume.GetID(), image.GetMTime(), frame, segmentation.GetID(), str(sid), parent.GetMTime() if parent else 0)
 
     def on_parameter_changed(self, caller=None, event=None):
         self.updateGUIFromMRML()
@@ -164,6 +173,10 @@ class SegmentEditorSmartContourEffect(AbstractScriptedSegmentEditorEffect):
             self.set_tolerance(self.tolerance + (1 if eventId == vtk.vtkCommand.MouseWheelForwardEvent else -1))
             return True
         if eventId == vtk.vtkCommand.MouseMoveEvent:
+            context = self.context(viewWidget)
+            if context != self.last_context:
+                self.clear()
+                self.last_context = context
             self.view = viewWidget
             self.xy = tuple(interactor.GetEventPosition())
             # Fixed-rate coalescing rather than debouncing indefinitely while moving.
@@ -197,7 +210,7 @@ class SegmentEditorSmartContourEffect(AbstractScriptedSegmentEditorEffect):
         node = self.scriptedEffect.parameterSetNode()
         volume = node.GetSourceVolumeNode()
         matrix = vtk.vtkMatrix4x4()
-        volume.GetRASToIJKMatrix(matrix)
+        vtk.vtkMatrix4x4.Invert(volume_world_matrix(volume),matrix)
         xy_ras = self.view.mrmlSliceNode().GetXYToRAS().MultiplyPoint((self.xy[0],self.xy[1],0,1))
         ijk = matrix.MultiplyPoint(xy_ras)
         frame = context[2]
@@ -247,7 +260,7 @@ class SegmentEditorSmartContourEffect(AbstractScriptedSegmentEditorEffect):
         coordinates = np.column_stack((pixels.reshape(-1,2),
                                        np.full(len(x)*4,frame),np.ones(len(x)*4)))
         ijk_ras = vtk.vtkMatrix4x4()
-        volume.GetIJKToRASMatrix(ijk_ras)
+        ijk_ras.DeepCopy(volume_world_matrix(volume))
         ras_xy = vtk.vtkMatrix4x4()
         ras_xy.DeepCopy(self.view.mrmlSliceNode().GetXYToRAS())
         ras_xy.Invert()

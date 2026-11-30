@@ -75,7 +75,7 @@ def run():
             assert widget._frame == 2 and '只读查看' in widget.frame_label.text
             assert '分割非空帧' in widget.frame_label.text
             matrix = vtk.vtkMatrix4x4()
-            widget.session.volume.GetIJKToRASMatrix(matrix)
+            matrix.DeepCopy(widget.session.view_matrix())
             point = matrix.MultiplyPoint((0,0,1,1))
             plane = widget.slice_widget.mrmlSliceNode().GetSliceToRAS()
             offset = sum(point[i]*plane.GetElement(i,2) for i in range(3))
@@ -135,12 +135,59 @@ def run():
             widget.case_combo.clear();widget.case_combo.addItem('synthetic')
             widget.case_combo.blockSignals(False)
             widget.select_case(0)
-            assert not widget.session.read_only and widget.editor.enabled
+            assert not widget.session.read_only and widget.editor.enabled, errors
             assert widget.session.work is not None and widget.session.editor_node is not None
             assert widget.session.case is case and case.output.is_file()
             assert widget.editor.activeEffect().name == 'Paint'
+            loop = qt.QEventLoop();qt.QTimer.singleShot(200,loop.quit);loop.exec()
+            assert slicer.app.layoutManager().layout == slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView
+            from BreastContourLib.runtime import matrix_array
+            world = matrix_array(widget.session.view_matrix())
+            selected = matrix_array(widget.slice_widget.mrmlSliceNode().GetSliceToRAS())[:,3]
+            actual_index = (np.linalg.inv(world)@selected)[2]
+            assert abs(actual_index-widget._frame) < 1e-6
+            basis = world[:3,:3]/np.linalg.norm(world[:3,:3],axis=0)
+            expected = slicer.vtkMRMLSliceNode()
+            expected.SetSliceToRASByNTP(*(list(basis[:,0])+list(basis[:,1])+[0,0,0,0]))
+            base = matrix_array(expected.GetSliceToRAS())[:3,:3];base[:,1:] *= -1
+            yellow = slicer.app.layoutManager().sliceWidget('Yellow')
+            actual = matrix_array(yellow.mrmlSliceNode().GetSliceToRAS())[:3,:3]
+            np.testing.assert_allclose(actual[:,0],base[:,1],atol=1e-10)
+            np.testing.assert_allclose(actual[:,1],-base[:,0],atol=1e-10)
+            from itertools import product
+            dimensions = widget.session.shape[::-1]
+            corners = np.array([(*p,1) for p in product(*[(-0.5,d-0.5) for d in dimensions])]).T
+            for name in ('Red','Yellow','Green'):
+                view = slicer.app.layoutManager().sliceWidget(name)
+                node = view.mrmlSliceNode()
+                plane = np.linalg.inv(matrix_array(node.GetSliceToRAS()))@world@corners
+                span = np.ptp(plane[:2],axis=1)
+                fov = np.array(node.GetFieldOfView()[:2])
+                coverage = float(np.max(span/fov))
+                assert 0.85 < coverage < 1.15,(name,coverage)
+            event = qt.QMouseEvent(qt.QEvent.MouseButtonPress,qt.QPointF(10,10),qt.Qt.LeftButton,qt.Qt.LeftButton,qt.Qt.NoModifier)
+            assert widget.save_filter.eventFilter(yellow.sliceView(),event)
+            assert widget.session.view_preset
+            assert widget.view_options.visible
+            assert widget.annotation_panel.layout().indexOf(widget.editor) < widget.annotation_panel.layout().indexOf(widget.view_options)
+            widget.go_to_frame(2)
+            widget.view_aspect.setCurrentIndex(2)
+            for field,value in zip(widget.view_spacing_inputs,(0.22,0.22,0.66)):
+                field.setValue(value)
+            widget.apply_spacing_button.click()
+            assert widget._frame == 2
+            sid = widget.editor.currentSegmentID()
+            annotation = np.zeros(widget.session.shape,np.uint8)
+            annotation[2,10,12:20] = 1
+            slicer.util.updateSegmentBinaryLabelmapFromArray(annotation,widget.session.work,sid,widget.session.volume)
             with patch.object(widget,'run_check',return_value=[]):
                 assert widget.save()
+            reloaded = slicer.util.loadSegmentation(str(case.output),{'show':False})
+            try:
+                widget.session.validate_geometry(reloaded)
+                np.testing.assert_array_equal(widget.session.array('lesion',reloaded),annotation)
+            finally:
+                remove_node(reloaded)
             after_edit = hashes()
             assert all(after_edit[name] == digest for name,digest in before.items())
             assert widget.open_view(image_path,segmentation_path)
